@@ -1,291 +1,280 @@
-# Scoring and Internals
+# Hifimizer 2.0.1 — how it works
 
-This page covers Hifimizer's scoring mechanics, pruning, Hi-C phasing internals, walltime controls, objective
-tuning, and the full output directory layout. For installation and everyday usage, see the
-[README](../README.md).
+How hifimizer scores assemblies, searches parameters, decides when to stop and resumes. For installation
+and everyday use, see the [README](https://github.com/fka21/hifimizer#readme).
+
+- [Scoring](#scoring)
+- [What gets evaluated](#what-gets-evaluated)
+- [The search](#the-search)
+- [Pruning and stopping](#pruning-and-stopping)
+- [Reruns and resuming](#reruns-and-resuming)
+- [Walltimes](#walltimes)
+- [Output directory layout](#output-directory-layout)
+- [Changes in 2.0.1](#changes-in-201)
 
 ---
 
 ## Scoring
 
-### Fold change against the default assembly, scaled by measured movement
+### Bits against the default assembly
 
-**Trial 0 is always hifiasm with default parameters, and it is the reference every other trial is measured
-against.** Each metric is scored as a log2 fold change relative to that baseline, signed so that **positive
-always means better**, and then divided by how far that metric actually moves when the parameters change:
+Trial 0 is hifiasm with its own defaults, and every other trial is measured against it. Each metric is
+turned into **bits** — a log2 fold change against trial 0, signed so that **positive is always better**:
+
+| bits | meaning |
+| --- | --- |
+| +1 | twice as good as the default assembly |
+| 0 | no change |
+| −1 | twice as bad |
+
+Bits mean the same thing for every metric, whatever its unit, so no metric needs to be rescaled before it
+can be compared with another, and every trial is scored the moment it finishes. Trial 0 scores exactly 0,
+so the sign of a trial's score says whether it beat plain hifiasm.
+
+The **score** is the importance-weighted mean of the metrics' bits:
 
 ```
-score = Σ  importance × log2FC / scale
+score = Σ wᵢ · capped_bitsᵢ / Σ wᵢ
 ```
 
-- **Location** comes from a fixed reference. **Trial 0 scores exactly 0**, so the sign of a trial's score tells
-  you directly whether it beat plain hifiasm, and scores stay comparable for the whole study and across
-  resumes because the reference never drifts.
-- **Scale** comes from the burn-in. Without it, a metric that happens to swing proportionally more dominates
-  the objective regardless of whether those swings matter — fold change removes the *unit* problem (bp vs %)
-  but replaces it with a *volatility* problem.
+A mean rather than a sum, so the score means the same in every mode: `+0.10` is a tenth of a doubling on
+average, whether the run scores eight metrics or twelve, and the convergence thresholds are the same
+everywhere.
 
-The scale is the **root mean square of each metric's log2FC across the burn-in trials**, measured about the
-baseline rather than about the burn-in mean. That matters: if every random parameter set lands 4× worse than
-default but tightly clustered, the standard deviation about the mean is near zero and an entirely typical
-trial scores −28. The RMS about the baseline is 2.0 and the same trial scores −1.0, which is the honest
-reading. Scaled scores are clipped to ±5 so a metric with a small scale cannot produce a huge one.
+### What each metric is compared on
 
-A metric that did not move at all during the burn-in has no scale and is **dropped** from the objective for the
-rest of the study, with a warning — it cannot tell one parameter set from another, so scoring it only adds
-noise.
-
-Before the scales exist (i.e. during the burn-in itself) trials are scored on the raw fold change. They are
-re-scored on the way into the main study, so every value the optimizer sees is on one stationary scale.
-
-### The fold change itself
-
-`+1.00` log2FC = twice as good, `-1.00` = twice as bad, `0.00` = no change.
-
-log2 rather than a plain ratio because a plain ratio is asymmetric — a doubling moves 1.0 away from "no change"
-while a halving moves only 0.5 — so summing plain ratios quietly rewards the metrics that got worse. Fold
-changes are computed on **raw** values, never the internally stored `log(value + 1)` ones: a ratio of
-logarithms is not a fold change.
-
-Three metrics are not scored on the number they report, because a ratio of that number would mislead:
+Most metrics are compared on the number they report, with `+1` added to counts (several are legitimately
+zero on a good assembly). Three are compared on what they encode, because a ratio of the reported number
+would mislead:
 
 | Metric | Compared on | Why |
 | --- | --- | --- |
-| `qv` | the error rate it encodes, `10^(−qv/10)` | Phred is already a logarithm, so a ratio of QVs is a ratio of logarithms. A +3.01 dB gain is exactly one halving of the errors. |
-| `kmer_completeness` | the deficit, `100 − value` | Bounded at 100%, so the percentages barely move: 99.0 → 99.5 is a factor of 1.005, but the deficit halved. |
-| `trans_hap_rate` | the rate itself, floored | A percentage that is legitimately zero on a perfectly phased assembly. |
+| `qv` | the error rate, `10^(−qv/10)`, + 1e-6 | Phred is already a logarithm: 3 dB is one halving of the errors. The 1e-6 (QV 60) is about yak's resolution, so gains past QV ~60 pay out little. A QV of `inf` (no error k-mers found) counts as QV 100. |
+| `kmer_completeness` | the deficit, `100 − %`, + 0.5 points | 99.0 → 99.5% is one halving of what is missing. The 0.5-point pseudocount keeps the last tenths of a percent below 100 from dominating: reaching 100% from 99% is worth at most 1.6 bits. |
+| `trans_hap_rate` | the rate, + 0.1 points | Legitimately near zero on a well-phased assembly. |
 
-Counts get a `+1` pseudocount, since several are legitimately zero on a good assembly (missing markers,
-duplicated markers) and `0 → 0` must mean "no change" rather than a division by zero. Fold changes are clipped
-to ±5 log2 units (32×) so one collapsed metric cannot swamp the rest.
+### The cap
 
-A dataset where the parameters change nothing — an assembly that is already a single contig, say — stops
-cleanly after the burn-in with a message saying so, rather than optimizing noise.
+Bits are scale-free but not bounded: a collapsed assembly can be −9 bits on contig count. Each metric's
+bits are soft-capped as `cap · tanh(bits / cap)` (`--bits-cap`, default 4 = 16×): nearly unchanged up to
+about 2 bits, saturating beyond, and still order-preserving. `--bits-cap 0` disables it. The gfastats gate
+(below) compares uncapped bits.
 
-### The burn-in
+### Weights and groups
 
-`--burn-in-trials` (default 10) random parameter sets run after trial 0, before the optimization proper. They
-exist to measure the scales. Three things worth knowing:
+`weights.json` holds one positive **importance** per metric — what a doubling of that metric is worth
+relative to the others. Metrics move in groups, though (contig count and N50 nearly always move together),
+so what a property really carries is its group's total:
 
-- **They are never pruned.** They define the spread everything else is divided by, so cutting the bad tail out
-  of them would understate it.
-- **They are kept.** They are copied into the main study as its starting observations, re-scored, so TPE begins
-  with ten real data points rather than spending its own startup budget rediscovering them.
-- **The `.bin` files trial 0 writes are reused** by every burn-in trial and by the optimization that follows,
-  so the burn-in costs assembly time but not error-correction time.
+| Group | Default weights | Total |
+| --- | --- | --- |
+| Contiguity | `num_contigs` 1.0, `n50` 1.0, `length_diff` 0.5 | 2.5 |
+| Gene space | `missing` 1.0, `fragmented` 0.7, `multi_copy` 0.7 | 2.4 |
+| Accuracy | `qv` 1.0, `kmer_completeness` 1.0 | 2.0 |
+| Phasing (Hi-C) | `trans_hap_rate` 1.0 | 1.0 |
 
-Below about 5 the scale estimates are too noisy to divide by.
+Every run logs this table for its own mode, and every trial report splits its score by group. To shift the
+balance between properties, scale a whole group in `weights.json`. A metric missing from the file uses its
+default; keys that are no longer scored (`single_copy`, `kmer_completeness_hap1/2`) are ignored with a note.
+
+### Multi-objective mode
+
+`--multi-objective` optimises a Pareto front instead of one score: `n50`, `missing`, `qv`, `length_diff`,
+plus `trans_hap_rate` for Hi-C runs, on their raw values. Weights do not apply.
 
 ---
 
 ## What gets evaluated
 
-### Evaluation is alignment-free, apart from Hi-C phasing
-
-Mapping the read set back to every candidate assembly bought a consensus-accuracy estimate that `qv` already
-provides from k-mers without reference bias, and a missing-sequence estimate that `kmer_completeness` already
-provides — at the cost of a minimap2 pass, a sort, a `samtools stats` pass and a structural-variant call on
-*every single trial*, plus a full pass over the reads at startup to draw the subset.
-
-**What that trades away is the misassembly signal.** Split-read counts and SV calls were the only metrics that
-could see a chimeric join, and a misjoin has all the right k-mers in the right abundances: `qv` and
-`kmer_completeness` cannot detect it, and gene-space completeness only catches it when a marker happens to
-straddle the breakpoint. Since `n50` is being *maximised*, watch `fragmented` and `multi_copy`, and do not
-weight `n50` far above everything else — that is what stops the search buying contiguity with misjoins.
-
-### Per-haplotype scoring
-
-Hi-C and ultra-long runs produce two haplotypes. Scoring only hap1 leaves half the assembly out of the
-objective, so a parameter set that builds a good hap1 and a shattered hap2 would score the same as one that
-builds two good haplotypes.
-
-These are therefore scored **separately per haplotype** when a second haplotype exists:
-
-| Metric | Single haplotype | Two haplotypes |
+| Stage | Metrics | Notes |
 | --- | --- | --- |
-| `num_contigs` | `num_contigs` | `num_contigs_hap1`, `num_contigs_hap2` |
-| `n50` | `n50` | `n50_hap1`, `n50_hap2` |
-| `length_diff` | `length_diff` | `length_diff_hap1`, `length_diff_hap2` |
-| `kmer_completeness` | `kmer_completeness` | per haplotype **and** combined (see below) |
+| gfastats | `num_contigs`, `n50`, `length_diff` | Seconds per trial; feeds the pruning gate. |
+| yak | `qv`, `kmer_completeness` | The read k-mer hash is built once and reused. `--no-kmer-eval` disables it. |
+| compleasm → BUSCO | `missing`, `fragmented`, `multi_copy` (`single_copy` reported only) | compleasm first; BUSCO with metaeuk, then augustus, as fallbacks. `--no-busco` disables it. |
+| Hi-C phasing | `trans_hap_rate` (`hic_pairs_informative` reported) | Hi-C runs only; `--no-hic-phasing` disables it. |
 
-Splitting rather than averaging is the point: a mean N50 lets one contiguous haplotype hide a shattered one,
-and a mean length deviation lets +10 Mb on hap1 cancel −10 Mb on hap2. Each per-haplotype metric carries half
-the single-haplotype importance, so splitting does not silently double how much that property counts for.
+**Pick the right lineage** (`--busco-lineage`, default `metazoa_odb12`). With an unrelated lineage nearly
+every gene comes back missing in every trial, and the gene-space group carries no signal.
 
-`qv` is also measured per haplotype (`qv_hap1`, `qv_hap2`); the scored `qv` is their mean.
+### Phased runs
 
-**k-mer completeness is scored both ways on purpose.** Per-haplotype completeness is structurally capped by
-heterozygosity and is *higher* for a collapsed assembly that packed both alleles into one haplotype — on its
-own it rewards exactly the failure mode Hi-C phasing exists to avoid. The combined (hap1 + hap2) figure is the
-only metric that penalises that collapse, so both are kept.
+Hi-C and ultra-long runs produce two haplotypes. Contiguity is scored **per haplotype**
+(`num_contigs_hap1`/`_hap2` …, each at half weight), so a good hap1 cannot hide a shattered hap2. QV is the
+mean of both haplotypes. k-mer completeness is measured **once, over both haplotypes together** — the only
+form that penalises a collapsed assembly that packed both alleles into one haplotype. Gene-space
+completeness runs on hap1 only: each haplotype should carry the full gene set, and it is the most expensive
+stage.
 
-**Gene-space completeness stays on hap1.** It is the most expensive stage in the run, and each haplotype should
-carry the full gene set once, so one haplotype already answers the question; running it twice would double the
-cost of every trial to average two nearly identical numbers. Collapsed phasing still surfaces here as
-`multi_copy` on hap1.
+### Hi-C phasing
 
-### Hi-C phasing consistency
+The haplotypes are concatenated with contigs renamed `h1_*`/`h2_*`, a subset of Hi-C pairs
+(`--num-hic-reads`, default 1,000,000) is aligned, and pairs whose mates land on different contigs are
+counted by whether both contigs belong to the same haplotype:
+`trans_hap_rate = 100 × trans / (cis + trans)`. It is the only metric that responds to `--s-base`,
+`--f-perturb` and `--l-msjoin`. The MAPQ filter (`--hic-min-mapq`, default 20) discards most pairs by design —
+only reads over distinguishing variants carry phasing information — so be generous with `--num-hic-reads`.
 
-Active only with `--hic1`/`--hic2`, and the only place reads are still aligned. The two haplotype assemblies
-are concatenated with their contigs renamed `h1_*` / `h2_*`, a fixed subset of Hi-C pairs is aligned to that,
-and pairs whose two mates land on *different contigs* are counted by whether those contigs belong to the same
-haplotype:
+### What is not measured
 
-```
-trans_hap_rate = 100 × trans / (cis + trans)
-```
+Evaluation is alignment-free apart from Hi-C. That keeps trials cheap, but nothing here sees a **chimeric
+join**: a misjoin has all the right k-mers. Since N50 is being maximised, keep an eye on `fragmented` and
+`multi_copy`, and do not weight contiguity far above everything else.
 
-Hi-C contacts occur within a physical chromosome, so cross-haplotype links mean contigs were assigned to the
-wrong haplotype. This is the only metric that responds directly to `--s-base`, `--f-perturb` and `--l-msjoin`;
-without it those parameters are tuned against an objective that cannot see phasing quality at all.
+### Failures
 
-Two things worth knowing:
-
-- **The MAPQ filter (`--hic-min-mapq`, default 20) discards most reads by design.** Two haplotypes of one
-  individual are nearly identical, so reads that do not overlap a distinguishing variant map ambiguously and
-  carry no phasing information. What survives is the informative subset — but it is a minority, so
-  `--num-hic-reads` needs to be generous. `hic_pairs_informative` is reported every trial so a suspiciously
-  good rate computed from a handful of pairs is visible rather than silently trusted.
-- **It is a fit statistic, not an independent test.** hifiasm phased using these same reads. It still separates
-  parameter sets that phase from ones that do not, which is what the optimizer needs.
-
-Disable with `--no-hic-phasing`.
-
-### Other implementation details
-
-- **k-mer metrics (yak).** The read k-mer hash is built **once** during setup from the full read set and reused
-  by every trial. Disable with `--no-kmer-eval`.
-- **Gene-space completeness** is scored with **compleasm** by default, falling back to **BUSCO with metaeuk**
-  and then **BUSCO with augustus**. Each attempt gets `--busco-walltime`, and the first backend that succeeds is
-  cached and reused. BUSCO's own miniprot backend is deliberately not in the chain: compleasm *is* miniprot, so
-  re-running it under BUSCO would spend another walltime to learn nothing.
-
-  compleasm and BUSCO cannot share a conda environment (their pinned dependencies conflict), so compleasm is
-  installed into its **own** environment and invoked by absolute path. The container sets `$COMPLEASM_BIN`;
-  outside it, create the environment from `environment.compleasm.yml` next to the main one and hifimizer will
-  find it, or point at it with `--compleasm-bin`. Use `--no-compleasm` to force BUSCO.
-- **Bin-file compatibility.** Every trial shares one hifiasm `-o` prefix so the expensive `.bin` files are
-  reused. hifiasm resumes from whatever it finds there without checking that the flags match, so hifimizer
-  records them in `work/hifiasm/.fingerprint.json` and refuses to start if they changed. Use `--force-rerun`.
+A tool that fails on **trial 0** is retired for the whole study, and the study is scored without its
+metrics. A tool that fails **later** discards just that trial (it would not be comparable), and the study
+stops after `--max-metric-skips` (default 5) such trials. A trial that loses a metric for its own assembly
+only is not compared for the best trial.
 
 ---
 
-## Early trial pruning
+## The search
 
-gfastats costs seconds; yak and gene-space completeness cost hours. Since gfastats runs first, a trial whose
-contiguity has already collapsed can be recognised and abandoned before any of that is paid for.
+| Mode | Tuned parameters |
+| --- | --- |
+| always | `-x` 0.59–0.99, `-y` 0.01–0.41, `-s` 0.55–1, `-n` 0–10, `-m` 0.5–20 M, `-p` 1–10,000, `-u` 0/1 |
+| Hi-C | `--s-base` 0–1, `--f-perturb` 0–1, `--l-msjoin` 1–10 M |
+| Hi-C or ultra-long, not `--primary` | `--dual-scaf` on/off |
+| ultra-long | `--path-max` 0–1, `--path-min` 0–1 |
+| `--sensitive` | `-D` 3–20, `-N` 50–400, `--max-kocc` 1,000–5,000, `-k` {21, 31, 51, 61}, `-w` {21, 31, 51, 61, 71}, `--max-od-ec` {0.04, 0.06, 0.08} (ONT {0.07, 0.09, 0.11}), `--max-od-final` {0.03, 0.05, 0.07} |
 
-After gfastats, a trial is pruned when **at least `--prune-min-metrics` (default 2)** of contig count, N50 and
-length difference are worse than the default assembly by more than `--prune-fc` (default `1.0` log2 units,
-i.e. twice as bad). With two haplotypes each haplotype is checked separately, so a collapse in hap2 alone
-still counts.
+Notes:
 
-Two deliberate properties:
+- `--dual-scaf` only acts on the hap1/hap2 output, so it is not tuned where the scored assembly is the
+  primary contig set (plain HiFi runs, `--primary`).
+- `--max-od-final` is capped at `--max-od-ec`, which hifiasm requires.
+- **`--sensitive` redoes error correction in every trial.** Its parameters act on the k-mer filtering,
+  overlap and error-correction stages, which hifiasm skips whenever it finds cached `.bin` files, so the
+  cache is deleted before every run. Expect each trial to take several times longer.
+- Pin any parameter with `--hifiasm-extra` (e.g. `"-s 0.5 -k 41"`): it is used in every run and leaves the
+  search. Unrecognised arguments are passed through unchanged.
 
-- **The bar never moves.** It is measured against trial 0, not the best trial so far. Measured against the
-  running best it ratcheted: every improvement tightened the gate on every later trial, so a study that found
-  one good assembly early then pruned nearly everything after it.
-- **One metric is never enough.** Contig count, N50 and length difference are strongly coupled, so one drifting
-  out is ordinary variation; several going at once is a collapse.
+**Samplers** (`--sampler`):
 
-Only the gfastats metrics can trigger this — a poor QV or BUSCO score does not. Pruned trials do not count
-towards `--max-metric-skips`, which tracks a different failure (a metric tool that worked on the baseline and
-then broke).
+| | |
+| --- | --- |
+| `tpe` (default) | Multivariate TPE: models the parameters jointly, since hifiasm's graph-cleaning parameters interact. Works in both single- and multi-objective mode. |
+| `gp` | Gaussian-process Bayesian optimisation. Can need fewer trials on small budgets; single-objective only, and it ignores pruned trials. |
+| `random` | No model. A baseline for judging the other two — the best set it finds is not a tuned result. |
 
-If `--max-consecutive-pruned` (default 10) trials are pruned back to back without one completing, the study
-stops and reports the best trial so far. Prunes scattered across a long study are expected and do not count.
+---
 
-Set `--prune-fc 0` or `--prune-min-metrics 0` to disable pruning.
+## Pruning and stopping
+
+**The gfastats gate.** gfastats costs seconds; yak and gene-space completeness cost hours. A trial is
+pruned straight after gfastats when at least `--prune-min-metrics` (default 2) of contig count, N50 and
+length difference are worse than the default assembly by more than `--prune-bits` (default 1 bit, i.e.
+twice as bad). The bar is always trial 0, never the best trial so far, so it does not tighten as the study
+improves. `--prune-bits 0` disables it.
+
+**Stopping early.** The study stops on the first of:
+
+- **convergence** — 2 of 4 detectors (plateau, stagnation, relative improvement, statistical) agree, after
+  `--convergence-warmup` (default 5) trials. Status is logged after every trial;
+- `--max-consecutive-pruned` (default 10) trials in a row without a score. The message says whether they were
+  pruned by the gate or failed (e.g. hifiasm exiting with an error) and quotes the latest failure;
+- `--max-metric-skips` discarded trials (see [Failures](#failures));
+- `--num-trials` (default 100) trials in this run.
 
 ---
 
 ## Reruns and resuming
 
-Hifimizer persists its study in `optuna_study.db`, so runs are resumable and specific results can be
-reproduced without re-optimizing:
+Re-running the same command resumes the study in the output directory:
 
-- `--force-rerun` — discard any existing study and artifacts and start fresh.
-- `--rerun-best` — skip optimization and rebuild the assembly from the best parameters in an existing study.
-- `--rerun-trial N` — skip optimization and rebuild the assembly from the parameters of trial `N`.
+| Situation | What happens |
+| --- | --- |
+| study converged or was halted | no new trials; best trial reported. `--continue-stopped` clears the stop and continues. |
+| study ran out of `--num-trials` | up to `--num-trials` more trials |
+| final assembly already built from the best trial | reused, not rebuilt (`final_assembly/final_assembly.json` records which trial, parameters and hifiasm flags built it) |
+| different `--sampler` than the study started with | refused before anything runs; use the original sampler, or `--force-rerun` |
+| different hifiasm flags (`--primary`, Hi-C, UL, `--ont`, `--sensitive`, `--hifiasm-extra`) | refused: the cached `.bin` files would not match. Use `--force-rerun`. |
+| another hifimizer run already using the directory | refused, naming the run that holds it |
+| study from hifimizer before 2.0.1 | refused (different scoring); use `--force-rerun` |
 
-Without `--force-rerun`, an existing study in the output directory is resumed. The reference lives in
-`work/cache/baseline_metrics.json` and `work/cache/metric_scales.json`; a study cannot be resumed without both,
-since its trials would not be comparable with new ones.
+Other modes:
 
----
-
-## Walltime controls
-
-Long-running external steps are individually bounded. When a step exceeds its limit the entire process group
-is killed, and the trial is pruned.
-
-- `--trial-walltime HOURS` (default 24) — per-trial hifiasm limit; also applied to the final assembly.
-- `--gfastats-walltime HOURS` (default 0.5)
-- `--yak-walltime HOURS` (default 2) — the one-off `yak count` and each per-trial `yak qv`.
-- `--busco-walltime HOURS` (default 6) — per gene-prediction-backend attempt.
-- `--hic-phasing-walltime HOURS` (default 4) — Hi-C subsetting and the phasing alignment.
+- `--force-rerun` — delete the study and intermediates and start over (logs are kept).
+- `--rerun-best` / `--rerun-trial N` — rebuild and evaluate one parameter set into `final_assembly/`, without
+  optimising.
+- `--default-hifiasm` — a single hifiasm run with default parameters.
+- `--dry-run` — check inputs and tools, print the trial-0 command, assemble nothing.
 
 ---
 
-## Tuning the objective
+## Walltimes
 
-`weights.json` holds an **importance** per metric. Because every metric is already signed so that positive
-means better, these are all **positive** and answer one question: *what is one scale unit of movement on this
-metric worth, relative to the others?* One scale unit is "about as far as this metric typically moved during
-the burn-in", so equal importances mean equal say in the objective regardless of how volatile each metric is.
+Each external step is bounded; a step that overruns has its whole process tree killed.
 
-Any metric absent from the file falls back to a built-in default. The optimization direction of each metric is
-defined in `src/optim_directions.json`.
+| Option | Default | Bounds |
+| --- | --- | --- |
+| `--trial-walltime` | 24 h | each hifiasm run, including the final assembly |
+| `--gfastats-walltime` | 0.5 h | gfastats |
+| `--yak-walltime` | 2 h | the one-off `yak count` and each `yak qv` |
+| `--busco-walltime` | 6 h | each gene-space backend attempt |
+| `--hic-phasing-walltime` | 4 h | Hi-C subsetting and alignment |
 
-Use `--multi-objective` to optimize a Pareto front over individual metrics instead of a single score. In that
-mode the objectives are the raw metric values, not fold changes, since each Pareto axis is independent.
-
-Each trial logs a metric report showing, per metric, the raw measurement in its natural units, its log2 fold
-change against the baseline, and that fold change scaled by the metric's burn-in movement (the last is what the
-importance multiplies).
-
-Convergence status is reported after every trial so a study closing in on convergence is distinguishable from
-one that has not moved. Pruned trials count as "no improvement" rather than being skipped, so a run that has
-stopped finding anything converges instead of grinding on.
-
-> **Note**
->
-> `--sensitive` **can improve assemblies occasionally**, but will significantly **increase runtime**.
+A step that times out on trial 0 is retired like any other failing tool; raise its walltime and re-run with
+`--force-rerun` to get it back.
 
 ---
 
 ## Output directory layout
 
-By default an `output/` directory is created in the current working directory. Final results live directly
-under the output directory; all intermediates live under `work/` and can be deleted to reclaim space (at the
-cost of a full hifiasm recompute on the next run).
-
 ```
 output/
-├── final_assembly/              # Optimized assembly (best parameters)
-│
-├── default_assembly/            # Baseline hifiasm run (default parameters, trial 0)
-│
-├── logs/                        # main.log + per-command, per-trial logs
-│
-├── optuna_output/               # Optuna plots + per-metric history
-│
-├── optuna_study.db              # Optuna study database (all trials, params and metrics)
-│
-├── best_params_checkpoint.json  # Best parameters seen so far
-│
-└── work/                        # Intermediates — safe to delete
-    ├── hifiasm/                 # Shared hifiasm prefix (.bin files + .fingerprint.json)
-    ├── reads/                   # Hi-C subset for phasing (Hi-C runs only)
-    ├── kmers/                   # yak read k-mer hash (built once, reused by all trials)
-    ├── busco_downloads/         # BUSCO lineage datasets (fallback backend)
-    ├── compleasm_downloads/     # compleasm lineage library (primary backend)
-    ├── cache/                   # baseline_metrics.json, metric_scales.json, stage state
-    └── trials/trial_<id>/       # Per-trial completeness / yak scratch
+├── final_assembly/            best assembly; final_assembly.json says which trial built it
+├── default_assembly/          trial 0: hifiasm defaults
+├── logs/                      main.log + one log per command and trial
+├── optuna_output/             optimisation history, parameter importances, per-metric histories
+├── optuna_study.db            the study: every trial's parameters, metrics and score
+├── best_params_checkpoint.json   best parameters so far (updated during the run)
+├── .hifimizer.lock            held while a run uses this directory
+└── work/                      intermediates — safe to delete, at the cost of a full recompute
+    ├── hifiasm/               shared hifiasm prefix (.bin cache + flag fingerprint)
+    ├── kmers/                 yak read k-mer hash
+    ├── reads/                 Hi-C read subset
+    ├── compleasm_downloads/   compleasm lineage library
+    ├── busco_downloads/       BUSCO lineage datasets
+    ├── cache/                 baseline metrics, stage state, backend cache
+    └── trials/                per-trial scratch, removed after each trial
 ```
 
-If the best trial turns out to be trial 0, no final assembly is built: the default assembly already on disk
-*is* the result, and the log says so rather than spending another hifiasm run reproducing it.
+If trial 0 wins, no final assembly is built: `default_assembly/` is the result.
 
-Metric history plots are written on each metric's **natural** scale — N50 in bp, length difference in Mb — not
-in the `log(value + 1)` space used internally.
+---
+
+## Changes in 2.0.1
+
+**Scoring**
+- Metrics are scored in bits against trial 0 from the first trial on. The burn-in and the per-metric
+  scales it measured are gone (`--burn-in-trials` is accepted and ignored).
+- Per-metric soft cap (`--bits-cap`); the score is a weighted **mean**; pseudocounts for k-mer
+  completeness, QV and the trans-haplotype rate.
+- `single_copy` and the per-haplotype k-mer completeness are no longer scored; the Pareto front uses
+  `missing` instead of `single_copy`.
+- Weight groups are reported per run and per trial.
+
+**Search**
+- `--sampler tpe|gp|random`; TPE is now multivariate, and also drives `--multi-objective` (replacing
+  MOEA/D / NSGA-III).
+- `--sensitive` deletes the `.bin` cache before every hifiasm run, so its parameters actually take effect,
+  and also tunes `-k`, `-w`, `--max-od-ec` and `--max-od-final`.
+- `--dual-scaf` is tuned in ultra-long runs too, and never with `--primary`.
+- `--prune-bits` replaces `--prune-fc` (still accepted).
+
+**Resuming**
+- A converged or halted study runs no new trials unless `--continue-stopped` is given.
+- A study is tied to its sampler; an existing final assembly is reused when it matches the best trial.
+- An output directory can only be used by one run at a time.
+
+**Fixes**
+- After `--force-rerun`, contiguity metrics were read from the previous study's logs.
+- A trial that lost one metric for its own assembly could make a worse trial the final pick.
+- `--compleasm-download-path` and `--busco-download-path` were ignored during trials, so lineages were
+  downloaded again; `--no-compleasm` and `--compleasm-bin` were ignored there too. compleasm now also gets
+  the lineage's OrthoDB version (`--odb`), and BUSCO runs offline when the dataset is present.
+- `--genome-size` was rounded to whole megabases (4.64m became 5 Mb; under 500 kb was rejected).
+- A QV of `inf` dropped QV from the score.
+- Repeated hifiasm failures were reported as contiguity collapse at the gfastats gate.
