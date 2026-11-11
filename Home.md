@@ -1,4 +1,4 @@
-# Hifimizer 2.0.1 — how it works
+# Hifimizer 2.0.2 — how it works
 
 How hifimizer scores assemblies, searches parameters, decides when to stop and resumes. For installation
 and everyday use, see the [README](https://github.com/fka21/hifimizer#readme).
@@ -10,7 +10,7 @@ and everyday use, see the [README](https://github.com/fka21/hifimizer#readme).
 - [Reruns and resuming](#reruns-and-resuming)
 - [Walltimes](#walltimes)
 - [Output directory layout](#output-directory-layout)
-- [Changes in 2.0.1](#changes-in-201)
+- [Changes in 2.0.2](#changes-in-201)
 
 ---
 
@@ -63,7 +63,9 @@ about 2 bits, saturating beyond, and still order-preserving. `--bits-cap 0` disa
 ### Weights and groups
 
 `weights.json` holds one positive **importance** per metric — what a doubling of that metric is worth
-relative to the others. Metrics move in groups, though (contig count and N50 nearly always move together),
+relative to the others. The file used is `--weights PATH` if given, else a `weights.json` in the directory
+the command is started from, else one in `--output-dir`, else the bundled defaults. It is read once per
+run and logged at the start. Metrics move in groups, though (contig count and N50 nearly always move together),
 so what a property really carries is its group's total:
 
 | Group | Default weights | Total |
@@ -147,8 +149,13 @@ Notes:
 - **`--sensitive` redoes error correction in every trial.** Its parameters act on the k-mer filtering,
   overlap and error-correction stages, which hifiasm skips whenever it finds cached `.bin` files, so the
   cache is deleted before every run. Expect each trial to take several times longer.
-- Pin any parameter with `--hifiasm-extra` (e.g. `"-s 0.5 -k 41"`): it is used in every run and leaves the
-  search. Unrecognised arguments are passed through unchanged.
+- Pin any parameter with `--hifiasm-extra` (e.g. `"-s 0.5 -k 41"`): it is used in every run — trial 0
+  included, so the baseline is the same experiment — and leaves the search, in any mode. Unrecognised
+  arguments are passed through unchanged. A pinned `--dual-scaf` where it cannot apply is reported and
+  ignored.
+- What a trial records as its parameters is exactly what hifiasm ran: pins included, `--max-od-final`
+  after its cap, values rounded. That is what `--rerun-*`, the best-trial report, the checkpoint and
+  `final_assembly.json` use.
 
 **Samplers** (`--sampler`):
 
@@ -195,7 +202,8 @@ Re-running the same command resumes the study in the output directory:
 
 Other modes:
 
-- `--force-rerun` — delete the study and intermediates and start over (logs are kept).
+- `--force-rerun` — delete the study, its checkpoint and intermediates and start over (earlier runs' log
+  folders are kept).
 - `--rerun-best` / `--rerun-trial N` — rebuild and evaluate one parameter set into `final_assembly/`, without
   optimising.
 - `--default-hifiasm` — a single hifiasm run with default parameters.
@@ -226,7 +234,7 @@ A step that times out on trial 0 is retired like any other failing tool; raise i
 output/
 ├── final_assembly/            best assembly; final_assembly.json says which trial built it
 ├── default_assembly/          trial 0: hifiasm defaults
-├── logs/                      main.log + one log per command and trial
+├── logs/                      run_<time>_<pid>/ per run (main.log + one log per command and trial); latest → newest
 ├── optuna_output/             optimisation history, parameter importances, per-metric histories
 ├── optuna_study.db            the study: every trial's parameters, metrics and score
 ├── best_params_checkpoint.json   best parameters so far (updated during the run)
@@ -244,6 +252,29 @@ output/
 If trial 0 wins, no final assembly is built: `default_assembly/` is the result.
 
 ---
+
+## Changes in 2.0.2
+
+**Fixes**
+- After `--force-rerun`, contiguity metrics were read from the previous study's logs.
+- A trial that lost one metric for its own assembly could make a worse trial the final pick.
+- `--compleasm-download-path` and `--busco-download-path` were ignored during trials, so lineages were
+  downloaded again; `--no-compleasm` and `--compleasm-bin` were ignored there too. compleasm now also gets
+  the lineage's OrthoDB version (`--odb`), and BUSCO runs offline when the dataset is present.
+- `--genome-size` was rounded to whole megabases (4.64m became 5 Mb; under 500 kb was rejected).
+- A QV of `inf` dropped QV from the score.
+- Repeated hifiasm failures were reported as contiguity collapse at the gfastats gate.
+- Parameters pinned with `--hifiasm-extra` were missing from trial 0, and `-k`/`-w`/`-D`/`-N`/`--max-kocc`/
+  `--max-od-*` pinned without `--sensitive` were silently dropped; `--dry-run` showed the trial-0 command
+  without them.
+- Recorded trial parameters could differ from what hifiasm ran (capped `--max-od-final`, missing pins,
+  unrounded floats).
+- Logs were appended across runs, so a log file could start with an older run's commands; each run now
+  logs into its own folder.
+- `best_params_checkpoint.json` survived `--force-rerun`.
+- A `weights.json` next to the command was ignored, and weights were re-read every trial; `--weights PATH`
+  added.
+
 
 ## Changes in 2.0.1
 
@@ -268,13 +299,3 @@ If trial 0 wins, no final assembly is built: `default_assembly/` is the result.
 - A converged or halted study runs no new trials unless `--continue-stopped` is given.
 - A study is tied to its sampler; an existing final assembly is reused when it matches the best trial.
 - An output directory can only be used by one run at a time.
-
-**Fixes**
-- After `--force-rerun`, contiguity metrics were read from the previous study's logs.
-- A trial that lost one metric for its own assembly could make a worse trial the final pick.
-- `--compleasm-download-path` and `--busco-download-path` were ignored during trials, so lineages were
-  downloaded again; `--no-compleasm` and `--compleasm-bin` were ignored there too. compleasm now also gets
-  the lineage's OrthoDB version (`--odb`), and BUSCO runs offline when the dataset is present.
-- `--genome-size` was rounded to whole megabases (4.64m became 5 Mb; under 500 kb was rejected).
-- A QV of `inf` dropped QV from the score.
-- Repeated hifiasm failures were reported as contiguity collapse at the gfastats gate.
