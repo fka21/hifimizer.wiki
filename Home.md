@@ -10,7 +10,7 @@ and everyday use, see the [README](https://github.com/fka21/hifimizer#readme).
 - [Reruns and resuming](#reruns-and-resuming)
 - [Walltimes](#walltimes)
 - [Output directory layout](#output-directory-layout)
-- [Changes in 2.0.2](#changes-in-201)
+- [Changes in 2.0.2](#changes-in-202)
 
 ---
 
